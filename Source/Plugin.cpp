@@ -95,13 +95,11 @@ struct Bree6LookAndFeel : LookAndFeel_V4 {
         auto cy = bounds.getCentreY();
         auto angle = rotaryStartAngle + sliderPos * (rotaryEndAngle - rotaryStartAngle);
 
-        // Track background
         Path bgArc;
         bgArc.addCentredArc(cx, cy, radius, radius, 0.0f, rotaryStartAngle, rotaryEndAngle, true);
         g.setColour(Colour(0xff3c4854));
         g.strokePath(bgArc, PathStrokeType(3.0f, PathStrokeType::curved, PathStrokeType::rounded));
 
-        // Active orange arc
         if (sliderPos > 0.001f) {
             Path valArc;
             valArc.addCentredArc(cx, cy, radius, radius, 0.0f, rotaryStartAngle, angle, true);
@@ -109,19 +107,23 @@ struct Bree6LookAndFeel : LookAndFeel_V4 {
             g.strokePath(valArc, PathStrokeType(3.0f, PathStrokeType::curved, PathStrokeType::rounded));
         }
 
-        // Dark knob body
         float bodyR = radius * 0.78f;
         g.setColour(Colour(0xff14191f));
         g.fillEllipse(cx - bodyR, cy - bodyR, bodyR * 2.0f, bodyR * 2.0f);
         g.setColour(Colour(0xff2c3640));
         g.drawEllipse(cx - bodyR, cy - bodyR, bodyR * 2.0f, bodyR * 2.0f, 1.0f);
 
-        // White pointer line
         Path p;
         p.addRectangle(-1.2f, -bodyR + 2.0f, 2.4f, bodyR * 0.72f);
         g.setColour(Colour(0xffeef3f7));
         g.fillPath(p, AffineTransform::rotation(angle).translated(cx, cy));
     }
+};
+
+struct PatchData {
+    bool saved = false;
+    String name;
+    float norm[N] = {};
 };
 
 struct Proc : AudioProcessor, Timer, MidiInputCallback {
@@ -132,6 +134,10 @@ struct Proc : AudioProcessor, Timer, MidiInputCallback {
     int channel = 1;
     std::unique_ptr<MidiInput> in;
     std::unique_ptr<MidiOutput> out;
+
+    // Memoria de presets por clave "msb_lsb_prog"
+    std::map<String, PatchData> bankMem;
+    CriticalSection memLock;
 
     Proc() : AudioProcessor(BusesProperties().withInput("In", AudioChannelSet::stereo()).withOutput("Out", AudioChannelSet::stereo())) {
         for (int i = 0; i < N; ++i) {
@@ -153,6 +159,10 @@ struct Proc : AudioProcessor, Timer, MidiInputCallback {
 
     ~Proc() override { stopTimer(); in.reset(); }
 
+    String patchKey(int msb, int lsb, int prog) const {
+        return String(msb) + "_" + String(lsb) + "_" + String(prog);
+    }
+
     int value(int i) const {
         int v = roundToInt(par[i]->convertFrom0to1(par[i]->getValue()));
         return defs[i].opts ? defs[i].vals[v] : v;
@@ -166,10 +176,46 @@ struct Proc : AudioProcessor, Timer, MidiInputCallback {
         for (int i = 0; i < N; ++i) send(i);
     }
 
+    void saveCurrentPatch(const String& nm) {
+        patchName = nm;
+        PatchData pd;
+        pd.saved = true;
+        pd.name = nm;
+        for (int i = 0; i < N; ++i) pd.norm[i] = par[i]->getValue();
+        const ScopedLock sl(memLock);
+        bankMem[patchKey(bankMsb.load(), bankLsb.load(), program.load())] = pd;
+    }
+
+    void applySavedPatchIfExists(int msb, int lsb, int prog) {
+        PatchData pd;
+        bool found = false;
+        {
+            const ScopedLock sl(memLock);
+            auto it = bankMem.find(patchKey(msb, lsb, prog));
+            if (it != bankMem.end() && it->second.saved) {
+                pd = it->second;
+                found = true;
+            }
+        }
+        if (found) {
+            patchName = pd.name;
+            for (int i = 0; i < N; ++i) {
+                par[i]->setValueNotifyingHost(pd.norm[i]);
+                last[i] = value(i);
+            }
+        } else {
+            patchName = "Preset " + String(prog + 1);
+        }
+    }
+
     void sendProgramChange(int msb, int lsb, int prog) {
         bankMsb = jlimit(0, 127, msb);
         bankLsb = jlimit(0, 127, lsb);
         program = jlimit(0, 127, prog);
+
+        // Actualiza los knobs de la GUI con lo guardado para este preset (si existe)
+        applySavedPatchIfExists(bankMsb.load(), bankLsb.load(), program.load());
+
         if (out) {
             out->sendMessageNow(MidiMessage::controllerEvent(channel, 0, bankMsb.load()));
             out->sendMessageNow(MidiMessage::controllerEvent(channel, 32, bankLsb.load()));
@@ -200,7 +246,12 @@ struct Proc : AudioProcessor, Timer, MidiInputCallback {
 
     void handleIncomingMidiMessage(MidiInput*, const MidiMessage& m) override {
         if (m.getChannel() != channel) return;
-        if (m.isProgramChange()) { program = m.getProgramChangeNumber(); return; }
+        if (m.isProgramChange()) {
+            int np = m.getProgramChangeNumber();
+            program = np;
+            applySavedPatchIfExists(bankMsb.load(), bankLsb.load(), np);
+            return;
+        }
         if (! m.isController()) return;
         int cc = m.getControllerNumber(), val = m.getControllerValue();
         if (cc == 0)  { bankMsb = jlimit(0, 127, val); return; }
@@ -245,6 +296,14 @@ struct Proc : AudioProcessor, Timer, MidiInputCallback {
         String s = inId + "\n" + outId + "\n" + String(channel) + "\n"
                  + String(bankMsb.load()) + "\n" + String(bankLsb.load()) + "\n" + String(program.load()) + "\n" + patchName;
         for (int i = 0; i < N; ++i) s << "\n" << String(par[i]->getValue(), 6);
+        {
+            const ScopedLock sl(memLock);
+            for (auto& kv : bankMem) {
+                if (! kv.second.saved) continue;
+                s << "\n@PATCH|" << kv.first << "|" << kv.second.name.replace("|", " ");
+                for (int i = 0; i < N; ++i) s << "|" << String(kv.second.norm[i], 5);
+            }
+        }
         MemoryOutputStream(m, false).writeText(s, false, false, nullptr);
     }
 
@@ -264,6 +323,21 @@ struct Proc : AudioProcessor, Timer, MidiInputCallback {
             par[i]->setValueNotifyingHost(a[i + offset].getFloatValue());
             last[i] = value(i);
         }
+        {
+            const ScopedLock sl(memLock);
+            bankMem.clear();
+            for (int line = offset + N; line < a.size(); ++line) {
+                if (! a[line].startsWith("@PATCH|")) continue;
+                auto tok = StringArray::fromTokens(a[line], "|", "");
+                if (tok.size() >= 3 + N) {
+                    PatchData pd;
+                    pd.saved = true;
+                    pd.name = tok[2];
+                    for (int i = 0; i < N; ++i) pd.norm[i] = tok[3 + i].getFloatValue();
+                    bankMem[tok[1]] = pd;
+                }
+            }
+        }
         open();
     }
 };
@@ -272,38 +346,51 @@ struct Editor : AudioProcessorEditor, Timer, MidiKeyboardStateListener {
     Proc& p;
     Bree6LookAndFeel lnf;
 
-    // Top bar
     Label titleLbl { {}, "Panel 6" };
-    ComboBox outBox, chBox, bankBox, subBox;
+    ComboBox inBox, outBox, chBox, bankBox, subBox;
     TextButton presetBtns[8];
     Slider presetEncoder { Slider::RotaryHorizontalVerticalDrag, Slider::NoTextBox };
     Label presetEncLbl { {}, "001" };
     TextEditor nameEdit;
-    TextButton saveBtn { "Guardar" }, fromSynthBtn { "Del synth" }, sendAllBtn { "Enviar todo" };
+    TextButton saveBtn { "Guardar" }, sendAllBtn { "Enviar todo" };
 
-    // Bottom keyboard & wheels
     MidiKeyboardState kbdState;
     MidiKeyboardComponent kbd { kbdState, MidiKeyboardComponent::horizontalKeyboard };
     TextButton octDown { "Octava -" }, octUp { "Octava +" };
     Slider pitchWheel { Slider::LinearVertical, Slider::NoTextBox };
     Slider modWheel { Slider::LinearVertical, Slider::NoTextBox };
     Label pitchLbl { {}, "Pitch" }, modLbl { {}, "Mod" };
-    int baseOctave = 3; // C3 = 48
+    int baseOctave = 3;
+    int lastShownProg = -1;
 
     OwnedArray<Slider> sliders;
     OwnedArray<ComboBox> combos;
     OwnedArray<Label> labels;
     Component* ctl[N];
+    Array<MidiDeviceInfo> ins = MidiInput::getAvailableDevices();
     Array<MidiDeviceInfo> outs = MidiOutput::getAvailableDevices();
 
     Editor(Proc& pr) : AudioProcessorEditor(pr), p(pr) {
         setLookAndFeel(&lnf);
 
-        titleLbl.setFont(Font(20.0f, Font::bold));
+        titleLbl.setFont(Font(18.0f, Font::bold));
         titleLbl.setColour(Label::textColourId, Colour(0xffeef3f7));
         addAndMakeVisible(titleLbl);
 
-        outBox.setTextWhenNothingSelected("Salida del host");
+        inBox.setTextWhenNothingSelected("Entrada MIDI");
+        for (int i = 0; i < ins.size(); ++i) {
+            inBox.addItem(ins[i].name, i + 1);
+            if (ins[i].identifier == p.inId) inBox.setSelectedId(i + 1, dontSendNotification);
+        }
+        inBox.onChange = [this] {
+            if (inBox.getSelectedId() > 0) {
+                p.inId = ins[inBox.getSelectedId() - 1].identifier;
+                p.open();
+            }
+        };
+        addAndMakeVisible(inBox);
+
+        outBox.setTextWhenNothingSelected("Salida MIDI");
         for (int i = 0; i < outs.size(); ++i) {
             outBox.addItem(outs[i].name, i + 1);
             if (outs[i].identifier == p.outId) outBox.setSelectedId(i + 1, dontSendNotification);
@@ -326,29 +413,22 @@ struct Editor : AudioProcessorEditor, Timer, MidiKeyboardStateListener {
             subBox.addItem("Sub " + String(b + 1), b + 1);
         }
         auto triggerBank = [this] {
-            int msb = bankBox.getSelectedId() - 1;
-            int lsb = subBox.getSelectedId() - 1;
-            int prog = p.program.load();
-            p.sendProgramChange(msb, lsb, prog);
+            p.sendProgramChange(bankBox.getSelectedId() - 1, subBox.getSelectedId() - 1, p.program.load());
         };
         bankBox.onChange = triggerBank;
         subBox.onChange = triggerBank;
         addAndMakeVisible(bankBox);
         addAndMakeVisible(subBox);
 
-        // Botones 1..8 con cambio DIRECTO (sin botón Sync)
         for (int k = 0; k < 8; ++k) {
             presetBtns[k].setButtonText(String(k + 1));
-            presetBtns[k].setClickingTogglesState(false);
             presetBtns[k].onClick = [this, k] {
                 int base = (p.program.load() / 8) * 8;
-                int np = jlimit(0, 127, base + k);
-                p.sendProgramChange(p.bankMsb.load(), p.bankLsb.load(), np);
+                p.sendProgramChange(p.bankMsb.load(), p.bankLsb.load(), jlimit(0, 127, base + k));
             };
             addAndMakeVisible(presetBtns[k]);
         }
 
-        // Encoder rotatorio para cambiar presets (0..127 -> 001..128)
         presetEncoder.setRange(0, 127, 1);
         presetEncoder.setRotaryParameters(MathConstants<float>::pi * 1.2f, MathConstants<float>::pi * 2.8f, true);
         presetEncoder.onValueChange = [this] {
@@ -367,28 +447,25 @@ struct Editor : AudioProcessorEditor, Timer, MidiKeyboardStateListener {
         nameEdit.onTextChange = [this] { p.patchName = nameEdit.getText(); };
         addAndMakeVisible(nameEdit);
 
-        saveBtn.onClick = [this] { p.patchName = nameEdit.getText(); };
-        fromSynthBtn.onClick = [this] { /* placeholder si el synth soporta dump */ };
+        saveBtn.onClick = [this] { p.saveCurrentPatch(nameEdit.getText()); };
         sendAllBtn.onClick = [this] { p.sendAll(); };
         addAndMakeVisible(saveBtn);
-        addAndMakeVisible(fromSynthBtn);
         addAndMakeVisible(sendAllBtn);
 
-        // Posiciones barra superior
-        titleLbl.setBounds(16, 12, 82, 28);
-        outBox.setBounds(102, 12, 178, 28);
-        chBox.setBounds(286, 12, 72, 28);
-        bankBox.setBounds(364, 12, 88, 28);
-        subBox.setBounds(458, 12, 76, 28);
-        for (int k = 0; k < 8; ++k) presetBtns[k].setBounds(542 + k * 25, 13, 23, 26);
-        presetEncoder.setBounds(750, 6, 36, 36);
-        presetEncLbl.setBounds(746, 38, 44, 14);
-        nameEdit.setBounds(794, 12, 118, 28);
-        saveBtn.setBounds(918, 12, 68, 28);
-        fromSynthBtn.setBounds(992, 12, 76, 28);
-        sendAllBtn.setBounds(1074, 12, 90, 28);
+        // Barra superior (Entrada + Salida + Canal + Banco/Sub + 1-8 + Encoder + Nombre + Guardar + Enviar)
+        titleLbl.setBounds(14, 12, 72, 28);
+        inBox.setBounds(88, 12, 130, 28);
+        outBox.setBounds(224, 12, 130, 28);
+        chBox.setBounds(360, 12, 68, 28);
+        bankBox.setBounds(434, 12, 82, 28);
+        subBox.setBounds(522, 12, 68, 28);
+        for (int k = 0; k < 8; ++k) presetBtns[k].setBounds(598 + k * 24, 13, 22, 26);
+        presetEncoder.setBounds(796, 6, 36, 36);
+        presetEncLbl.setBounds(792, 38, 44, 14);
+        nameEdit.setBounds(842, 12, 148, 28);
+        saveBtn.setBounds(996, 12, 74, 28);
+        sendAllBtn.setBounds(1076, 12, 90, 28);
 
-        // Helper para colocar controles dentro de cada tarjeta
         auto placeControl = [this](int idx, int x, int y, int w, int h, bool isCombo) {
             auto& d = defs[idx];
             auto* l = labels.add(new Label({}, d.name));
@@ -417,64 +494,62 @@ struct Editor : AudioProcessorEditor, Timer, MidiKeyboardStateListener {
             }
         };
 
-        // Fila 1 de tarjetas: y=58, h=202
-        // 0: Oscilador (x=14, w=274)
-        placeControl(0,  26,  86, 82, 74, true);   // Onda
-        placeControl(1, 114,  86, 82, 86, false);  // PW
-        placeControl(2, 198,  86, 82, 86, false);  // LFO pitch
-        placeControl(3,  26, 174, 82, 82, false);  // LFO PWM
-        placeControl(4, 114, 174, 82, 82, false);  // Rueda LFO
-        placeControl(5, 198, 174, 82, 82, false);  // AT LFO
+        // 0: Oscilador
+        placeControl(0,  26,  86, 82, 74, true);
+        placeControl(1, 114,  86, 82, 86, false);
+        placeControl(2, 198,  86, 82, 86, false);
+        placeControl(3,  26, 174, 82, 82, false);
+        placeControl(4, 114, 174, 82, 82, false);
+        placeControl(5, 198, 174, 82, 82, false);
 
-        // 1: Filtro (x=298, w=346)
-        placeControl(6,  310,  86, 80, 82, false); // Cutoff
-        placeControl(7,  392,  86, 80, 82, false); // Resonance
-        placeControl(8,  474,  86, 80, 82, false); // Env 1
-        placeControl(9,  556,  86, 80, 82, false); // LFO
-        placeControl(10, 310, 174, 80, 82, false); // Keyboard
-        placeControl(11, 392, 174, 80, 82, false); // Velocity
-        placeControl(12, 474, 174, 80, 82, false); // Aftertouch
-        placeControl(13, 556, 174, 80, 82, false); // Mod wheel
+        // 1: Filtro
+        placeControl(6,  310,  86, 80, 82, false);
+        placeControl(7,  392,  86, 80, 82, false);
+        placeControl(8,  474,  86, 80, 82, false);
+        placeControl(9,  556,  86, 80, 82, false);
+        placeControl(10, 310, 174, 80, 82, false);
+        placeControl(11, 392, 174, 80, 82, false);
+        placeControl(12, 474, 174, 80, 82, false);
+        placeControl(13, 556, 174, 80, 82, false);
 
-        // 2: Amplificador (x=654, w=268)
-        placeControl(14, 666,  86, 80, 82, false); // LFO amp
-        placeControl(15, 748,  86, 80, 82, false); // Key amp
-        placeControl(16, 830,  86, 80, 82, false); // Velocity amp
-        placeControl(17, 666, 174, 80, 82, false); // Nivel
-        placeControl(18, 748, 174, 80, 82, false); // Volumen
+        // 2: Amplificador
+        placeControl(14, 666,  86, 80, 82, false);
+        placeControl(15, 748,  86, 80, 82, false);
+        placeControl(16, 830,  86, 80, 82, false);
+        placeControl(17, 666, 174, 80, 82, false);
+        placeControl(18, 748, 174, 80, 82, false);
 
-        // 3: LFO (x=932, w=234)
-        placeControl(19, 954,  86, 190, 56, true);  // Forma
-        placeControl(20, 1009, 162, 82, 88, false); // Rate
+        // 3: LFO
+        placeControl(19, 954,  86, 190, 56, true);
+        placeControl(20, 1009, 162, 82, 88, false);
 
-        // Fila 2 de tarjetas: y=272, h=172
-        // 4: Envolvente 1 (x=14, w=282)
-        placeControl(21,  24, 310, 65, 92, false); // Attack
-        placeControl(22,  91, 310, 65, 92, false); // Decay
-        placeControl(23, 158, 310, 65, 92, false); // Sustain
-        placeControl(24, 225, 310, 65, 92, false); // Release
+        // 4: Envolvente 1
+        placeControl(21,  24, 310, 65, 92, false);
+        placeControl(22,  91, 310, 65, 92, false);
+        placeControl(23, 158, 310, 65, 92, false);
+        placeControl(24, 225, 310, 65, 92, false);
 
-        // 5: Envolvente 2 (x=306, w=282)
-        placeControl(25, 316, 310, 65, 92, false); // Attack
-        placeControl(26, 383, 310, 65, 92, false); // Decay
-        placeControl(27, 450, 310, 65, 92, false); // Sustain
-        placeControl(28, 517, 310, 65, 92, false); // Release
+        // 5: Envolvente 2
+        placeControl(25, 316, 310, 65, 92, false);
+        placeControl(26, 383, 310, 65, 92, false);
+        placeControl(27, 450, 310, 65, 92, false);
+        placeControl(28, 517, 310, 65, 92, false);
 
-        // 6: Voces (x=598, w=292)
-        placeControl(29, 610, 296, 88, 60, true);  // Modo voz
-        placeControl(30, 706, 296, 82, 72, false); // Detune
-        placeControl(31, 794, 296, 82, 72, false); // Glide
-        placeControl(32, 610, 368, 82, 72, false); // Intervalo
-        placeControl(33, 706, 368, 82, 72, false); // Transpose
-        placeControl(34, 794, 368, 82, 72, false); // Bend range
+        // 6: Voces
+        placeControl(29, 610, 296, 88, 60, true);
+        placeControl(30, 706, 296, 82, 72, false);
+        placeControl(31, 794, 296, 82, 72, false);
+        placeControl(32, 610, 368, 82, 72, false);
+        placeControl(33, 706, 368, 82, 72, false);
+        placeControl(34, 794, 368, 82, 72, false);
 
-        // 7: Efectos (x=900, w=266)
-        placeControl(35, 928,  296, 92, 72, false); // Chorus
-        placeControl(36, 1044, 296, 92, 72, false); // Delay time
-        placeControl(37, 928,  368, 92, 72, false); // Feedback
-        placeControl(38, 1044, 368, 92, 72, false); // Delay mix
+        // 7: Efectos
+        placeControl(35, 928,  296, 92, 72, false);
+        placeControl(36, 1044, 296, 92, 72, false);
+        placeControl(37, 928,  368, 92, 72, false);
+        placeControl(38, 1044, 368, 92, 72, false);
 
-        // Teclado inferior + ruedas Pitch / Mod
+        // Teclado + ruedas
         octDown.onClick = [this] { baseOctave = jlimit(0, 6, baseOctave - 1); kbd.setLowestVisibleKey(baseOctave * 12); };
         octUp.onClick   = [this] { baseOctave = jlimit(0, 6, baseOctave + 1); kbd.setLowestVisibleKey(baseOctave * 12); };
         addAndMakeVisible(octDown);
@@ -539,6 +614,11 @@ struct Editor : AudioProcessorEditor, Timer, MidiKeyboardStateListener {
         subBox.setSelectedId(jlimit(1, 8, p.bankLsb.load() + 1), dontSendNotification);
 
         int prog = p.program.load();
+        if (prog != lastShownProg) {
+            lastShownProg = prog;
+            nameEdit.setText(p.patchName, dontSendNotification);
+        }
+
         int activeSlot = prog % 8;
         for (int k = 0; k < 8; ++k) {
             presetBtns[k].setColour(TextButton::buttonColourId,
@@ -565,13 +645,10 @@ struct Editor : AudioProcessorEditor, Timer, MidiKeyboardStateListener {
             g.drawText(title, (int) x + 12, (int) y + 8, (int) w - 24, 18, Justification::centredLeft);
         };
 
-        // Fila 1
         drawCard(14,  58, 274, 202, "Oscilador");
         drawCard(298, 58, 346, 202, "Filtro");
         drawCard(654, 58, 268, 202, "Amplificador");
         drawCard(932, 58, 234, 202, "LFO");
-
-        // Fila 2
         drawCard(14,  272, 282, 172, "Envolvente 1");
         drawCard(306, 272, 282, 172, "Envolvente 2");
         drawCard(598, 272, 292, 172, "Voces");
