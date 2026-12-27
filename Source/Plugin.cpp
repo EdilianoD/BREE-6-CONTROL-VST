@@ -1,4 +1,7 @@
 #include <juce_audio_utils/juce_audio_utils.h>
+#include <map>
+#include <set>
+#include "ArpSeq.h"
 using namespace juce;
 
 struct Def { int cc; const char* name; int sec, lo, hi, init; const char* opts; int vals[7]; };
@@ -137,7 +140,8 @@ struct Proc : AudioProcessor, Timer, MidiInputCallback {
 
     // Memoria de presets por clave "msb_lsb_prog"
     std::map<String, PatchData> bankMem;
-    CriticalSection memLock;
+    CriticalSection memLock, outLock;
+    ArpSeq engine;
 
     Proc() : AudioProcessor(BusesProperties().withInput("In", AudioChannelSet::stereo()).withOutput("Out", AudioChannelSet::stereo())) {
         for (int i = 0; i < N; ++i) {
@@ -154,10 +158,17 @@ struct Proc : AudioProcessor, Timer, MidiInputCallback {
             addParameter(par[i]);
             last[i] = value(i);
         }
+        engine.emit = [this] (int note, int vel) {
+            const ScopedLock sl(outLock);
+            if (! out) return;
+            if (vel > 0) out->sendMessageNow(MidiMessage::noteOn(channel, note, (uint8) vel));
+            else         out->sendMessageNow(MidiMessage::noteOff(channel, note));
+        };
+        engine.start();
         startTimerHz(30);
     }
 
-    ~Proc() override { stopTimer(); in.reset(); }
+    ~Proc() override { stopTimer(); in.reset(); engine.stopTimer(); engine.panic(); }
 
     String patchKey(int msb, int lsb, int prog) const {
         return String(msb) + "_" + String(lsb) + "_" + String(prog);
@@ -223,17 +234,13 @@ struct Proc : AudioProcessor, Timer, MidiInputCallback {
         }
     }
 
-    void sendNote(int note, bool on, float vel = 0.8f) {
-        if (! out) return;
-        if (on) out->sendMessageNow(MidiMessage::noteOn(channel, note, vel));
-        else    out->sendMessageNow(MidiMessage::noteOff(channel, note));
-    }
-
     void sendPitchWheel(int val) {
+        const ScopedLock sl(outLock);
         if (out) out->sendMessageNow(MidiMessage::pitchWheel(channel, jlimit(0, 16383, val)));
     }
 
     void sendModWheel(int val) {
+        const ScopedLock sl(outLock);
         if (out) out->sendMessageNow(MidiMessage::controllerEvent(channel, 1, jlimit(0, 127, val)));
     }
 
@@ -246,6 +253,7 @@ struct Proc : AudioProcessor, Timer, MidiInputCallback {
 
     void handleIncomingMidiMessage(MidiInput*, const MidiMessage& m) override {
         if (m.getChannel() != channel) return;
+        if (m.isNoteOnOrOff()) { externalNote(m, false); return; }
         if (m.isProgramChange()) {
             int np = m.getProgramChangeNumber();
             program = np;
@@ -271,18 +279,50 @@ struct Proc : AudioProcessor, Timer, MidiInputCallback {
         }
     }
 
+    // Notas externas (Arp/Seq Ext). thru = false para el puerto de entrada, asi no hay eco al Bree6
+    void externalNote(const MidiMessage& m, bool thru) {
+        const ScopedLock sl(engine.lock);
+        if (m.isNoteOff()) engine.keyUp(m.getNoteNumber());
+        else if (engine.ext) engine.keyDown(m.getNoteNumber(), m.getVelocity(), thru);
+    }
+
     void open() {
-        in.reset(); out.reset();
+        engine.panic();
+        in.reset();
+        { const ScopedLock sl(outLock); out.reset(); }
         if (inId.isNotEmpty()) { in = MidiInput::openDevice(inId, this); if (in) in->start(); }
-        if (outId.isNotEmpty()) out = MidiOutput::openDevice(outId);
+        if (outId.isNotEmpty()) {
+            auto device = MidiOutput::openDevice(outId);
+            const ScopedLock sl(outLock);
+            out = std::move(device);
+        }
     }
 
     const String getName() const override { return "Bree6 Panel"; }
     void prepareToPlay(double, int) override {}
     void releaseResources() override {}
-    void processBlock(AudioBuffer<float>&, MidiBuffer&) override {}
+    void processBlock(AudioBuffer<float>&, MidiBuffer& midi) override {
+        {
+            const ScopedLock sl(engine.lock);
+            engine.hostBpm = 0;
+            engine.hostPlaying = false;
+            if (auto* head = getPlayHead())
+                if (auto position = head->getPosition()) {
+                    engine.hostBpm = position->getBpm().orFallback(0.0);
+                    if (auto ppq = position->getPpqPosition()) {
+                        engine.hostPpq = *ppq;
+                        engine.hostPlaying = position->getIsPlaying();
+                    }
+                    engine.hostStamp = ArpSeq::now();
+                }
+        }
+        for (const auto meta : midi) {
+            const auto m = meta.getMessage();
+            if (m.isNoteOnOrOff()) externalNote(m, true);
+        }
+    }
     double getTailLengthSeconds() const override { return 0; }
-    bool acceptsMidi() const override { return false; }
+    bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
     bool hasEditor() const override { return true; }
     AudioProcessorEditor* createEditor() override;
@@ -303,6 +343,10 @@ struct Proc : AudioProcessor, Timer, MidiInputCallback {
                 s << "\n@PATCH|" << kv.first << "|" << kv.second.name.replace("|", " ");
                 for (int i = 0; i < N; ++i) s << "|" << String(kv.second.norm[i], 5);
             }
+        }
+        {
+            const ScopedLock sl(engine.lock);
+            s << "\n@ARP|" << engine.settingsToString() << "\n@SEQ|" << engine.seqToString();
         }
         MemoryOutputStream(m, false).writeText(s, false, false, nullptr);
     }
@@ -339,12 +383,18 @@ struct Proc : AudioProcessor, Timer, MidiInputCallback {
             }
         }
         open();
+        for (auto& line : a) {
+            if (line.startsWith("@ARP|")) engine.settingsFromString(line.substring(5));
+            if (line.startsWith("@SEQ|")) engine.seqFromString(line.substring(5));
+        }
     }
 };
 
 struct Editor : AudioProcessorEditor, Timer, MidiKeyboardStateListener {
     Proc& p;
     Bree6LookAndFeel lnf;
+    ArpSeqPanel arpSeq { p.engine };
+    TooltipWindow tooltips { this };
 
     Label titleLbl { {}, "Panel 6" };
     ComboBox inBox, outBox, chBox, bankBox, subBox;
@@ -405,7 +455,7 @@ struct Editor : AudioProcessorEditor, Timer, MidiKeyboardStateListener {
 
         for (int c = 1; c <= 16; ++c) chBox.addItem("Can " + String(c), c);
         chBox.setSelectedId(p.channel, dontSendNotification);
-        chBox.onChange = [this] { p.channel = chBox.getSelectedId(); };
+        chBox.onChange = [this] { p.engine.panic(); p.channel = chBox.getSelectedId(); };
         addAndMakeVisible(chBox);
 
         for (int b = 0; b < 8; ++b) {
@@ -549,41 +599,44 @@ struct Editor : AudioProcessorEditor, Timer, MidiKeyboardStateListener {
         placeControl(37, 928,  368, 92, 72, false);
         placeControl(38, 1044, 368, 92, 72, false);
 
+        addAndMakeVisible(arpSeq);
+        arpSeq.setTopLeftPosition(14, 456);
+
         // Teclado + ruedas
         octDown.onClick = [this] { baseOctave = jlimit(0, 6, baseOctave - 1); kbd.setLowestVisibleKey(baseOctave * 12); };
         octUp.onClick   = [this] { baseOctave = jlimit(0, 6, baseOctave + 1); kbd.setLowestVisibleKey(baseOctave * 12); };
         addAndMakeVisible(octDown);
         addAndMakeVisible(octUp);
-        octDown.setBounds(112, 460, 82, 24);
-        octUp.setBounds(200, 460, 82, 24);
+        octDown.setBounds(112, 624, 82, 24);
+        octUp.setBounds(200, 624, 82, 24);
 
         pitchWheel.setRange(0, 16383, 1);
         pitchWheel.setValue(8192, dontSendNotification);
         pitchWheel.onValueChange = [this] { p.sendPitchWheel((int) pitchWheel.getValue()); };
         pitchWheel.onDragEnd = [this] { pitchWheel.setValue(8192, sendNotificationAsync); };
         addAndMakeVisible(pitchWheel);
-        pitchWheel.setBounds(24, 488, 28, 146);
+        pitchWheel.setBounds(24, 652, 28, 146);
 
         modWheel.setRange(0, 127, 1);
         modWheel.setValue(0, dontSendNotification);
         modWheel.onValueChange = [this] { p.sendModWheel((int) modWheel.getValue()); };
         addAndMakeVisible(modWheel);
-        modWheel.setBounds(64, 488, 28, 146);
+        modWheel.setBounds(64, 652, 28, 146);
 
         pitchLbl.setJustificationType(Justification::centred);
         modLbl.setJustificationType(Justification::centred);
-        pitchLbl.setBounds(16, 636, 44, 16);
-        modLbl.setBounds(56, 636, 44, 16);
+        pitchLbl.setBounds(16, 800, 44, 16);
+        modLbl.setBounds(56, 800, 44, 16);
         addAndMakeVisible(pitchLbl);
         addAndMakeVisible(modLbl);
 
         kbdState.addListener(this);
         kbd.setLowestVisibleKey(baseOctave * 12);
         kbd.setKeyWidth(34.0f);
-        kbd.setBounds(112, 490, 1054, 160);
+        kbd.setBounds(112, 654, 1054, 160);
         addAndMakeVisible(kbd);
 
-        setSize(1180, 666);
+        setSize(1180, 830);
         timerCallback();
         startTimerHz(20);
     }
@@ -594,10 +647,10 @@ struct Editor : AudioProcessorEditor, Timer, MidiKeyboardStateListener {
     }
 
     void handleNoteOn(MidiKeyboardState*, int, int midiNoteNumber, float velocity) override {
-        p.sendNote(midiNoteNumber, true, velocity);
+        p.engine.keyDown(midiNoteNumber, jlimit(1, 127, roundToInt(velocity * 127.0f)));
     }
     void handleNoteOff(MidiKeyboardState*, int, int midiNoteNumber, float) override {
-        p.sendNote(midiNoteNumber, false);
+        p.engine.keyUp(midiNoteNumber);
     }
 
     void timerCallback() override {

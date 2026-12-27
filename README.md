@@ -4,6 +4,7 @@ Panel de control MIDI en C++/JUCE para Bree6 con:
 - Selectores directos de **Banco (CC0)**, **Sub-banco (CC32)** y **Preset (Program Change)** sin necesidad de botón *Sync*.
 - Botones **- / +** y **encoder rotatorio** para pasar presets.
 - Sincronización bidireccional de los 39 parámetros CC hacia el VST3/DAW.
+- Arpegiador y secuenciador (según el Bree6 Keyboard), sincronizables con el DAW.
 
 ## Compilar automáticamente con GitHub Actions (sin instalar Visual Studio)
 1. Subí estos archivos a un repositorio nuevo en tu cuenta de GitHub.
